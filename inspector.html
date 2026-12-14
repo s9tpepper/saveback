@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Save Back Inspector</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { margin: 2rem 0; padding-inline: clamp(1rem, 2vw, 2rem); }
+  button { font: inherit; padding: .45rem .8rem; }
+  h2, h3 { margin-bottom: .3rem; }
+  section { margin-block: 1.5rem; }
+  .table-wrap { overflow-x: auto; }
+  table {
+    border-collapse: collapse;
+    table-layout: fixed;
+    inline-size: 100%;
+    min-inline-size: 52rem;
+    font-size: .95rem;
+  }
+  th, td {
+    box-sizing: border-box;
+    text-align: start;
+    vertical-align: top;
+    padding: .6rem;
+    overflow-wrap: anywhere;
+  }
+  tr { border-bottom: 1px solid GrayText; }
+  .field-column { inline-size: 18%; }
+  .control-column { inline-size: 10%; }
+  .type-column { inline-size: 16%; }
+  .candidates-column { inline-size: 32%; }
+  .answer-column { inline-size: 24%; }
+</style>
+<main>
+  <a id="demo-link" href="./prototype-satchel.html">Back to Save Back demo</a>
+  <h1>Save Back Inspector</h1>
+  <p id="instructions">Visit the form in another tab in this Firefox window. Then return here and click Inspect last web tab.</p>
+  <button id="inspect" type="button">Inspect last web tab</button>
+  <p id="status" role="status"></p>
+  <section id="results" aria-labelledby="result-title" hidden>
+    <h2 id="result-title">Testing results</h2>
+    <p id="target"></p>
+    <p id="counts"></p>
+    <div id="forms"></div>
+  </section>
+  <p>The inspector checks the main document using Firefox’s built-in field detection. Stored candidates can explain suggestions on blank fields. Exact matches show whether the current answer has a backing record. Results show counts, and the page and stored answers stay untouched.</p>
+</main>
+
+<script id="form-reader" type="text/plain">
+const [expectedURL] = arguments;
+if (location.href !== expectedURL) {
+  throw new Error("The web tab navigated. Inspect it again.");
+}
+
+const groups = new Map();
+const { AutofillFormFactory } = ChromeUtils.importESModule(
+  "resource://gre/modules/shared/AutofillFormFactory.sys.mjs"
+);
+const { FormAutofillHandler } = ChromeUtils.importESModule(
+  "resource://gre/modules/shared/FormAutofillHandler.sys.mjs"
+);
+const loginManager = window.windowGlobalChild.getActor("LoginManager");
+const controls = [...document.querySelectorAll("input, select, textarea")];
+const passwordForms = new Set(controls.filter(field => field.hasBeenTypePassword).map(field => field.form));
+const ignoredTypes = new Set(["button", "submit", "reset", "image"]);
+const sensitiveTypes = new Set(["checkbox", "password", "file", "hidden"]);
+
+function labelText(element) {
+  if (!element) {
+    return "";
+  }
+  const label = element.cloneNode(true);
+  for (const control of label.querySelectorAll("input, select, textarea, button, datalist")) {
+    control.remove();
+  }
+  return label.textContent.trim();
+}
+
+for (const field of controls) {
+  const { form, type, name, id } = field;
+  if (ignoredTypes.has(type)) {
+    continue;
+  }
+  if (!groups.has(form)) {
+    const formLike = AutofillFormFactory.createFromField(field);
+    const details = FormAutofillHandler.collectFormFieldDetails(formLike);
+    groups.set(form, {
+      fields: [],
+      radios: new Map(),
+      details: details.map((detail, index) => ({ ...detail.toVanillaObject(), inspectorIndex: index })),
+      detailIds: new Map(details.map((detail, index) => [detail.element, index])),
+    });
+  }
+  const { fields, radios, details, detailIds } = groups.get(form);
+  const key = name || id;
+  const label = field.getAttribute("aria-label") ||
+    [...(field.labels || [])].map(labelText).filter(Boolean).join(" ") ||
+    field.placeholder || key || "Unlabeled field";
+  const autocomplete = field.getAttribute("autocomplete")?.trim().toLowerCase() || "";
+  const [hint = ""] = autocomplete.split(/\s+/).filter(token => token !== "webauthn").slice(-1);
+  const loginField = field.hasBeenTypePassword || hint === "username" ||
+    (field.tagName === "INPUT" && (loginManager?.isLoginManagerField(field) ||
+      (passwordForms.has(form) && /^(text|email)$/.test(type))));
+  let excluded;
+  if (loginField) {
+    excluded = "Login fields use Login Manager.";
+  } else if (sensitiveTypes.has(type)) {
+    excluded = type === "checkbox" ? "Checkboxes are out of scope." : "Protected control.";
+  } else if (field.matches(":disabled") || field.readOnly || !field.getClientRects().length) {
+    excluded = "Disabled, read-only, or hidden control.";
+  } else if (form?.autocomplete === "off" || hint === "off") {
+    excluded = "Autocomplete is off.";
+  } else if (/^(username|current-password|new-password|one-time-code|cc-|passport)/.test(hint) ||
+      /^(cc-|passport)/.test(details[detailIds.get(field)]?.fieldName || "")) {
+    excluded = "Credential, verification, payment, or passport field.";
+  } else if (autocomplete.split(/\s+/).includes("webauthn")) {
+    excluded = "WebAuthn field.";
+  }
+
+  const entry = { label: label.slice(0, 160), key, type, hint: hint === "on" ? "" : hint,
+    excluded, loginField, detailId: detailIds.get(field) };
+  if (type === "radio" && name && !excluded) {
+    if (!radios.has(name)) {
+      const groupLabel = labelText(field.closest("fieldset")?.querySelector("legend")) || name;
+      entry.label = groupLabel.slice(0, 160);
+      radios.set(name, entry);
+      fields.push(entry);
+    }
+    if (field.checked) {
+      Object.assign(radios.get(name), { value: field.value, hint: entry.hint });
+    }
+  } else if (type === "select-multiple" && !excluded && field.selectedOptions.length) {
+    for (const [index, option] of [...field.selectedOptions].entries()) {
+      fields.push({ ...entry, label: `${entry.label} (selection ${index + 1})`, value: option.value });
+    }
+  } else {
+    if (!excluded && (type !== "radio" || field.checked)) {
+      entry.value = field.value;
+    }
+    fields.push(entry);
+  }
+}
+return [...groups].map(([form, { fields, details }]) => ({
+  label: form ? form.getAttribute("aria-label") || form.getAttribute("name") || form.id || "" : "Fields outside a form",
+  actionOrigin: form ? new URL(form.action, location.href).origin : location.origin,
+  details,
+  fields,
+}));
+</script>
+
+<script>
+  const inspect = document.querySelector("#inspect");
+  const status = document.querySelector("#status");
+  const results = document.querySelector("#results");
+  const forms = document.querySelector("#forms");
+  const inspectorId = crypto.randomUUID();
+  history.replaceState(null, "", "#" + inspectorId);
+  if (document.querySelector("[data-existing-profile]")) {
+    document.querySelector("#demo-link").hidden = true;
+  }
+
+  function render(summary) {
+    document.querySelector("#target").textContent = `${summary.title} (${summary.site})`;
+    const counts = new Map();
+    let total = 0;
+    for (const [index, form] of summary.forms.entries()) {
+      const section = document.createElement("section");
+      const heading = document.createElement("h3");
+      heading.textContent = form.label || `Form ${index + 1}`;
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      const table = document.createElement("table");
+      const header = table.createTHead().insertRow();
+      for (const [label, column] of [
+        ["Field", "field-column"],
+        ["Control", "control-column"],
+        ["Firefox field type", "type-column"],
+        ["Stored candidates", "candidates-column"],
+        ["Exact answer check", "answer-column"],
+      ]) {
+        const cell = document.createElement("th");
+        cell.scope = "col";
+        cell.className = column;
+        cell.textContent = label;
+        header.append(cell);
+      }
+      const body = table.createTBody();
+      for (const field of form.fields) {
+        total++;
+        counts.set(field.status, (counts.get(field.status) || 0) + 1);
+        const row = body.insertRow();
+        const label = row.insertCell();
+        label.textContent = field.label;
+        if (field.key && field.key !== field.label) {
+          const key = document.createElement("code");
+          key.textContent = field.key;
+          label.append(document.createElement("br"), key);
+        }
+        row.insertCell().textContent = field.type;
+        row.insertCell().textContent = field.nativeField || (field.hint ? field.hint + " (HTML hint)" : "—");
+        row.insertCell().textContent = field.candidates.join(" ") || "—";
+        const outcome = row.insertCell();
+        const result = document.createElement("strong");
+        result.textContent = field.status;
+        const notes = field.excluded || field.notes.join(" ");
+        outcome.append(result);
+        if (notes) {
+          outcome.append(document.createElement("br"), notes);
+        }
+      }
+      wrap.append(table);
+      section.append(heading, wrap);
+      forms.append(section);
+    }
+
+    const statuses = ["Exact record", "Capture gap", "No exact record", "No answer entered", "Excluded", "Lookup incomplete"];
+    const parts = statuses.filter(label => counts.has(label)).map(label => `${label} ${counts.get(label)}`);
+    const withCandidates = summary.forms.flatMap(form => form.fields).filter(field => field.hasCandidates).length;
+    document.querySelector("#counts").textContent = [`Fields with stored candidates ${withCandidates}`, ...parts].join(" · ");
+    results.hidden = false;
+    status.textContent = total ? `Inspected ${total} field entries.` : "No inputs, selects, or textareas found.";
+  }
+
+  inspect.addEventListener("click", async () => {
+    if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      status.textContent = "Open the inspector from the demo page in the Firefox window started by the prototype launcher.";
+      return;
+    }
+    inspect.disabled = true;
+    results.hidden = true;
+    forms.replaceChildren();
+    status.textContent = "Inspecting…";
+    try {
+      const response = await fetch("./api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "summarize", inspectorId }),
+        signal: AbortSignal.timeout(18_000),
+      });
+      const summary = await response.json();
+      if (!response.ok) {
+        throw new Error(summary.error);
+      }
+      if (summary.message) {
+        status.textContent = summary.message;
+      } else {
+        render(summary);
+      }
+    } catch (error) {
+      if (error.name === "TimeoutError") {
+        status.textContent = "Firefox did not respond in time. Check for an open Firefox prompt and try again.";
+      } else if (error instanceof TypeError) {
+        status.textContent = "Could not reach the prototype launcher. Check that it is running and reopen the inspector from the demo page.";
+      } else {
+        status.textContent = error.message;
+      }
+    } finally {
+      inspect.disabled = false;
+    }
+  });
+</script>
+</html>

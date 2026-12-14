@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Smart Form Fill Save Back prototype</title>
+<style>
+  body { max-width: 52rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui; }
+  fieldset { margin-block: 1rem; }
+  textarea.command { box-sizing: border-box; width: 100%; font-family: monospace; }
+  button { margin-block: 0.25rem; }
+  table { border-collapse: collapse; width: 100%; }
+  caption, th, td { padding: 0.35rem; text-align: start; }
+  caption { font-weight: bold; }
+  th, td { border-bottom: 1px solid; overflow-wrap: anywhere; }
+</style>
+<h1>Save Back by input</h1>
+<p><a href="./inspector.html">Open Save Back Inspector</a></p>
+<p>Check which answers Firefox saved and which ones could be offered on a different form.</p>
+
+<details>
+  <summary>Start the prototype</summary>
+  <p>Run this from the prototype directory. The launcher opens this page in a
+     disposable Firefox profile.</p>
+  <pre>node run-prototype.mjs --demo</pre>
+  <p>To use another Firefox build, set <code>SAVE_BACK_FIREFOX</code> to the
+     path of its executable.</p>
+</details>
+
+<h2>Demo</h2>
+<ol>
+  <li>Type example answers into the sample job application. Use made-up values,
+    such as <code>alex@example.test</code>.</li>
+  <li>Submit the sample form, then select <strong>Check submitted answers</strong>.
+    The results show which answers have a backing record.</li>
+  <li>Select <strong>Preview contact form</strong>. A saved email can be offered
+    even though the contact form uses a different field name.</li>
+</ol>
+
+<form action="./prototype-satchel.html" method="get" id="source">
+  <fieldset>
+    <legend>Sample job application</legend>
+    <p><label>Employer <input name="sbf_employer"></label></p>
+    <p><label>Job title <input name="sbf_title" autocomplete="organization-title"></label></p>
+    <p><label>Email <input type="email" name="sbf_email" autocomplete="email"></label></p>
+    <p><label>Date of birth <input type="date" name="sbf_birth_date" autocomplete="bday"></label></p>
+    <p><label>School <textarea name="sbf_school"></textarea></label></p>
+    <p><label>Work arrangement
+      <select name="sbf_work_arrangement">
+        <option value="remote">Remote</option>
+        <option value="onsite">On-site</option>
+      </select>
+    </label></p>
+    <fieldset>
+      <legend>Employment type</legend>
+      <label><input type="radio" name="sbf_employment" value="full-time" checked> Full-time</label>
+      <label><input type="radio" name="sbf_employment" value="part-time"> Part-time</label>
+    </fieldset>
+    <p><label><input type="checkbox" name="sbf_terms"> Agree to sample terms</label></p>
+    <button type="submit">Submit sample answers</button>
+  </fieldset>
+</form>
+<button type="button" id="check-source" disabled>Check submitted answers</button>
+<p id="source-status">Submit the application first.</p>
+
+<form id="destination">
+  <fieldset>
+    <legend>Sample contact form</legend>
+    <p><label>Contact email <input type="email" name="contact_email" autocomplete="email"></label></p>
+    <p><label>Phone <input type="tel" name="contact_phone" autocomplete="tel"></label></p>
+    <p><label>Message <textarea name="contact_message"></textarea></label></p>
+    <button type="button" id="preview-destination">Preview contact form</button>
+  </fieldset>
+</form>
+
+<p>For a different result, type a value into the contact email and preview again.
+   You can also clear form and search history in the disposable profile and
+   repeat the preview to see a missing record.</p>
+
+<section id="testing-results">
+  <h2>Testing results</h2>
+  <p id="results-status" role="status">Submit the sample form to get started.</p>
+  <button type="button" id="show-saved">Show saved references</button>
+  <button type="button" id="reset">Clear prototype references</button>
+  <div id="result-tables"></div>
+</section>
+
+<h2>Spot-check another site</h2>
+<p>Open a form in another tab in this Firefox window. Use made-up answers.
+   Choose the tab below and check its current answers or preview which saved
+   answers could be offered. The check reads the page without filling or
+   submitting it. It finds records already in Firefox, so a value typed into an
+   unsubmitted form may not have a backing record.</p>
+<form id="spot-check">
+  <p><label>Tab <select id="target-tab" required><option value="">Choose a tab</option></select></label>
+     <button type="button" id="refresh-tabs">Refresh tabs</button></p>
+  <p><label>Form or container selector <input id="target-selector" value="form" required></label></p>
+  <details>
+    <summary>Supply a classification for a field without an autocomplete hint</summary>
+    <p><label>HTML field name <input id="override-name" placeholder="workEmail"></label>
+       <label>Classification <input id="override-type" placeholder="email"></label></p>
+  </details>
+  <button type="submit" name="mode" value="capture">Check current answers</button>
+  <button type="submit" name="mode" value="preview">Preview saved answers</button>
+</form>
+<p>The demo uses declared <code>autocomplete</code> hints or the classifications
+   you supply above. These checks measure lookup and matching with those hints.</p>
+
+<script id="storage-engine" type="text/plain">
+return (() => {
+  const { FormHistory } = ChromeUtils.importESModule(
+    "resource://gre/modules/FormHistory.sys.mjs"
+  );
+  const { formAutofillStorage } = ChromeUtils.importESModule(
+    "resource://autofill/FormAutofillStorage.sys.mjs"
+  );
+  const { AutofillDataTypes } = ChromeUtils.importESModule(
+    "resource://gre/modules/shared/AutofillDataTypes.sys.mjs"
+  );
+  const entries = [];
+  const expected = new Map();
+  const textTypes = new Set(["text", "textarea", "email", "search", "tel", "url"]);
+
+  async function resolve({ store, guid, field }) {
+    if (store === "Satchel") {
+      const [record] = await FormHistory.search(["value"], { guid });
+      return record?.value;
+    }
+    await formAutofillStorage.initialize();
+    const profile = await formAutofillStorage.addresses.get(guid);
+    return profile?.[field];
+  }
+
+  async function capture(inputs, selectedNames) {
+    const results = [];
+    let addresses;
+    for (const input of inputs) {
+      if (selectedNames && !selectedNames.includes(input.name)) {
+        continue;
+      }
+      const { name, key, type, classification, autofillField, value } = input;
+      const result = { name, type, classification, status: "No exact backing record" };
+      results.push(result);
+      if (!value) {
+        result.status = "Empty value";
+        continue;
+      }
+      if (type === "checkbox" || type === "password" || type === "file" || type === "hidden") {
+        result.status = "Excluded control";
+        continue;
+      }
+
+      try {
+        let reference;
+        if (key) {
+          const [record] = await FormHistory.search(["guid"], { fieldname: key, value });
+          if (record) {
+            reference = { store: "Satchel", guid: record.guid };
+          }
+        }
+        if (!reference && AutofillDataTypes.typeIdForFieldName(autofillField) ===
+            AutofillDataTypes.ADDRESS) {
+          if (!addresses) {
+            await formAutofillStorage.initialize();
+            addresses = await formAutofillStorage.addresses.getAll();
+          }
+          const matches = addresses.filter(record => record[autofillField] === value);
+          if (matches.length > 1) {
+            result.status = "Multiple matching address profiles";
+            continue;
+          }
+          if (matches.length === 1) {
+            reference = { store: "Form Autofill addresses", guid: matches[0].guid, field: autofillField };
+          }
+        }
+        if (reference) {
+          let entry = entries.find(item =>
+            item.name === name && item.type === type && item.classification === classification &&
+            item.store === reference.store && item.guid === reference.guid &&
+            item.field === reference.field && expected.get(item) === value
+          );
+          if (!entry) {
+            entry = { name, type, classification, ...reference };
+            entries.push(entry);
+            expected.set(entry, value);
+          }
+          result.status = classification ? "Reference saved" : "Reference saved, unclassified";
+          result.store = reference.store;
+          result.guid = reference.guid;
+        }
+      } catch {
+        result.status = "Store lookup failed";
+      }
+    }
+    return results;
+  }
+
+  async function summarize({ forms, contextId, origin }) {
+    const { FormAutofillParent } = ChromeUtils.importESModule(
+      "resource://autofill/FormAutofillParent.sys.mjs"
+    );
+    const actor = BrowsingContext.get(contextId)?.currentWindowGlobal?.getActor("FormAutofill");
+    const stores = {
+      [AutofillDataTypes.ADDRESS]: "Form Autofill addresses",
+      [AutofillDataTypes.CREDIT_CARD]: "Form Autofill payment cards",
+      [AutofillDataTypes.PASSPORT]: "Form Autofill passports",
+    };
+    const satchelTypes = new Set(["text", "email", "search", "tel", "url"]);
+    const history = new Map();
+    const profiles = new Map();
+    const logins = new Map();
+    for (const form of forms) {
+      const autofillFields = new Map();
+      for (const section of FormAutofillParent.parseAndClassifyFields(form.details)) {
+        for (const detail of section.fieldDetails) {
+          autofillFields.set(detail.inspectorIndex, { detail, section });
+        }
+      }
+      delete form.details;
+      for (const field of form.fields) {
+        const { value, key, type, loginField, detailId } = field;
+        delete field.value;
+        delete field.detailId;
+        const autofill = autofillFields.get(detailId);
+        const isProtectedProfile = autofill?.section.type === AutofillDataTypes.CREDIT_CARD ||
+          autofill?.section.type === AutofillDataTypes.PASSPORT;
+        const excluded = field.excluded || (isProtectedProfile ? "Sensitive profile field." : "");
+        field.excluded = excluded;
+        field.nativeField = autofill?.detail.fieldName || (loginField ? "Login field" : "");
+        field.candidates = [];
+        field.hasCandidates = false;
+        const addCount = (store, count) => {
+          field.candidates.push(store + ": " + count + " stored.");
+          field.hasCandidates ||= count > 0;
+        };
+        const captureLimits = [];
+        if (!excluded && !satchelTypes.has(type)) {
+          captureLimits.push("Satchel skips this control type.");
+        }
+        if (!excluded && (!key || key === "searchbar-history")) {
+          captureLimits.push("Satchel needs a usable HTML name or ID.");
+        } else if (!excluded && (key.length > 200 || value?.trim().length > 200)) {
+          captureLimits.push("Satchel skips keys or trimmed values over 200 UTF-16 code units.");
+        }
+        if (value && !value.trim()) {
+          captureLimits.push("Satchel skips values that are empty after trimming.");
+        } else if (value && value !== value.trim()) {
+          captureLimits.push("Satchel trims leading and trailing whitespace when saving.");
+        }
+
+        const matches = [];
+        const lookupNotes = [];
+        if (loginField) {
+          try {
+            if (!logins.has(form.actionOrigin)) {
+              logins.set(form.actionOrigin, Services.logins.countLoginsAsync(
+                origin, form.actionOrigin === "null" ? null : form.actionOrigin, null
+              ));
+            }
+            addCount("Login Manager for this origin and form action", await logins.get(form.actionOrigin));
+          } catch {
+            lookupNotes.push("Login Manager lookup failed.");
+          }
+        }
+        if (!excluded && satchelTypes.has(type) && key && key !== "searchbar-history") {
+          try {
+            if (!history.has(key)) {
+              history.set(key, FormHistory.search(["value"], { fieldname: key }));
+            }
+            const rows = await history.get(key);
+            addCount("Satchel history for this key", rows.length);
+            if (value && rows.some(row => row.value === value)) {
+              matches.push("Satchel");
+            }
+          } catch {
+            lookupNotes.push("Satchel lookup failed.");
+          }
+        }
+        if (autofill && !loginField) {
+          const { detail, section } = autofill;
+          const store = stores[section.type];
+          if (store && (!excluded || (isProtectedProfile &&
+              ["Sensitive profile field.", "Credential, verification, payment, or passport field."].includes(excluded)))) {
+            if (!section.isEnabled()) {
+              field.candidates.push(store + " suggestions are disabled or unavailable in this session.");
+            }
+            if (!section.isValidSection() || !section.shouldAutofillField(detail)) {
+              field.candidates.push(store + " recognized this field, but the field does not qualify for native fill.");
+            } else {
+              try {
+                if (!profiles.has(detail.fieldName)) {
+                  await formAutofillStorage.initialize();
+                  profiles.set(detail.fieldName, actor.getRecords({ searchString: "", fieldName: detail.fieldName }));
+                }
+                const records = await profiles.get(detail.fieldName);
+                addCount(store, records.length);
+                if (value && section.type === AutofillDataTypes.ADDRESS &&
+                    records.some(record => record[detail.fieldName] === value)) {
+                  matches.push(store);
+                }
+              } catch {
+                lookupNotes.push(store + " lookup failed.");
+              }
+            }
+          }
+        }
+
+        field.candidates.push(...lookupNotes);
+        field.status = excluded ? "Excluded" : matches.length ? "Exact record" :
+          lookupNotes.length ? "Lookup incomplete" : captureLimits.length && !autofill ?
+            "Capture gap" : value ? "No exact record" : "No answer entered";
+        field.notes = [
+          ...matches.map(store => `Exact match in ${store}.`),
+          ...captureLimits,
+        ];
+      }
+      delete form.actionOrigin;
+    }
+    return forms;
+  }
+
+  async function preview(inputs) {
+    const results = [];
+    for (const input of inputs) {
+      const { name, type, classification, occupied, choices, maxLength } = input;
+      const result = { name, type, classification };
+      results.push(result);
+      if (!classification) {
+        result.status = "Unclassified";
+        continue;
+      }
+      if (occupied) {
+        result.status = "Already filled";
+        continue;
+      }
+      if (inputs.filter(field => field.classification === classification).length > 1) {
+        result.status = "Ambiguous destination fields";
+        continue;
+      }
+
+      const candidates = entries.filter(entry => entry.classification === classification);
+      const values = new Map();
+      const issues = new Set();
+      for (const entry of candidates) {
+        let value;
+        try {
+          value = await resolve(entry);
+        } catch {
+          issues.add("Store lookup failed");
+          continue;
+        }
+        if (value == null || value === "") {
+          issues.add("Backing record missing");
+        } else if (value !== expected.get(entry)) {
+          issues.add("Backing value changed");
+        } else if (choices ? !choices.includes(value) :
+          !textTypes.has(type) && entry.type !== type) {
+          issues.add("Destination cannot use this value");
+        } else if (maxLength >= 0 && value.length > maxLength) {
+          issues.add("Value exceeds destination length");
+        } else {
+          values.set(value, entry.store);
+        }
+      }
+
+      if (values.size === 1) {
+        [result.value, result.store] = values.entries().next().value;
+        result.status = "Would offer";
+      } else if (values.size > 1) {
+        result.status = "Multiple saved values";
+      } else {
+        result.status = [...issues].join(", ") || "No saved reference";
+      }
+    }
+    return results;
+  }
+
+  return {
+    capture,
+    summarize,
+    preview,
+    list() { return entries; },
+    reset() { entries.length = 0; expected.clear(); },
+  };
+})();
+</script>
+
+<script id="input-reader">
+  function readInputs(container, includeValues, overrides) {
+    const controls = container.elements || container.querySelectorAll("input, select, textarea");
+    const results = [];
+    const radios = new Map();
+    for (const field of controls) {
+      if (!["INPUT", "SELECT", "TEXTAREA"].includes(field.tagName) ||
+          field.matches(":disabled") || field.readOnly || !field.getClientRects().length ||
+          ["checkbox", "password", "file", "hidden", "submit", "button", "image", "reset"].includes(field.type)) {
+        continue;
+      }
+      const tokens = (field.getAttribute("autocomplete") || "").trim().toLowerCase().split(/\s+/);
+      const token = tokens.at(-1);
+      if (field.form?.autocomplete === "off" ||
+          /^(off|username|current-password|new-password|one-time-code|webauthn|cc-|passport-)/.test(token)) {
+        continue;
+      }
+      const name = field.name || field.id;
+      const role = tokens.filter(part => /^(shipping|billing|home|work|mobile|fax|pager)$/.test(part));
+      const hint = token && token !== "on" ? [...role, token].join(" ") : "";
+      const entry = {
+        name, key: name, type: field.type,
+        classification: Object.hasOwn(overrides, name) ? overrides[name] : hint,
+        autofillField: hint ? token : "",
+        occupied: Boolean(field.value),
+        maxLength: field.maxLength ?? -1,
+      };
+
+      if (field.type === "radio" && !includeValues) {
+        if (!radios.has(field.name)) {
+          entry.choices = [];
+          entry.occupied = false;
+          radios.set(field.name, entry);
+          results.push(entry);
+        }
+        const group = radios.get(field.name);
+        group.choices.push(field.value);
+        group.occupied ||= field.checked;
+        continue;
+      }
+      if (field.type === "radio" && !field.checked) {
+        continue;
+      }
+      if (field instanceof HTMLSelectElement) {
+        entry.choices = [...field.options].filter(option => !option.matches(":disabled"))
+          .map(option => option.value).filter(Boolean);
+      }
+      if (!includeValues) {
+        results.push(entry);
+      } else if (field.type === "select-multiple") {
+        for (const option of field.selectedOptions) {
+          results.push({ ...entry, value: option.value });
+        }
+      } else {
+        results.push({ ...entry, value: field.value });
+      }
+    }
+    return results;
+  }
+</script>
+
+<script>
+  const resultTables = document.querySelector("#result-tables");
+  const resultsStatus = document.querySelector("#results-status");
+  const resultKinds = new Map([
+    ["capture", "Save check"],
+    ["preview", "Destination preview"],
+    ["saved", "Saved references"],
+  ]);
+  const resultColumns = new Map([
+    ["name", "Input"], ["type", "Type"], ["classification", "Classification"],
+    ["status", "Result"], ["store", "Store"], ["guid", "Record GUID"],
+    ["field", "Record field"], ["value", "Suggested value"],
+  ]);
+
+  function renderResults({ kind, rows, message }) {
+    if (kind === "reset") {
+      resultTables.replaceChildren();
+    }
+    const title = resultKinds.get(kind);
+    if (!title || !Array.isArray(rows)) {
+      resultsStatus.textContent = message || "Could not read the testing results.";
+      return;
+    }
+
+    const columns = [...resultColumns].filter(([key]) => rows.some(row => Object.hasOwn(row, key)));
+    const table = document.createElement("table");
+    table.id = "results-" + kind;
+    table.createCaption().textContent = title;
+    const header = table.createTHead().insertRow();
+    for (const [, label] of columns) {
+      const heading = document.createElement("th");
+      heading.scope = "col";
+      heading.textContent = label;
+      header.append(heading);
+    }
+    const body = table.createTBody();
+    for (const row of rows) {
+      const tr = body.insertRow();
+      for (const [key] of columns) {
+        tr.insertCell().textContent = row[key] || "—";
+      }
+    }
+    const previous = document.getElementById(table.id);
+    if (previous) {
+      previous.replaceWith(table);
+    } else {
+      resultTables.append(table);
+    }
+    resultsStatus.textContent = rows.length
+      ? title + " updated (" + rows.length + ")."
+      : title + " has no results.";
+  }
+
+  async function request(body) {
+    const response = await fetch("./api", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.headers.get("Content-Type")?.startsWith("application/json")) {
+      throw new Error("Start the page with the prototype launcher.");
+    }
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error);
+    }
+    return result;
+  }
+
+  let busy = false;
+  async function run(action) {
+    if (busy) {
+      return;
+    }
+    busy = true;
+    resultsStatus.textContent = "Checking Firefox…";
+    try {
+      await action();
+    } catch (error) {
+      resultsStatus.textContent = error.message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  const submitted = new URLSearchParams(location.search);
+  const source = document.querySelector("#source");
+  const captured = readInputs(source, false, {}).flatMap(input =>
+    submitted.getAll(input.name).map(value => ({ ...input, value }))
+  );
+  const captureButton = document.querySelector("#check-source");
+  if (captured.length) {
+    captureButton.disabled = false;
+    document.querySelector("#source-status").textContent =
+      captured.length + " submitted inputs to check.";
+  }
+  captureButton.onclick = () => run(async () =>
+    renderResults({ kind: "capture", rows: await request({ action: "capture", inputs: captured }) })
+  );
+  document.querySelector("#preview-destination").onclick = () => run(async () => {
+    const inputs = readInputs(document.querySelector("#destination"), false, {});
+    renderResults({ kind: "preview", rows: await request({ action: "preview", inputs }) });
+  });
+  document.querySelector("#show-saved").onclick = () => run(async () =>
+    renderResults({ kind: "saved", rows: await request({ action: "list" }) })
+  );
+  document.querySelector("#reset").onclick = () => run(async () => {
+    await request({ action: "reset" });
+    renderResults({ kind: "reset", message: "Prototype references cleared." });
+  });
+
+  const target = document.querySelector("#target-tab");
+  document.querySelector("#refresh-tabs").onclick = () => run(async () => {
+    const selected = target.value;
+    const tabs = await request({ action: "tabs" });
+    target.replaceChildren(new Option("Choose a tab", ""),
+      ...tabs.map(tab => new Option(tab.title + " (" + new URL(tab.url).hostname + ")", tab.handle)));
+    target.value = tabs.some(tab => tab.handle === selected) ? selected : "";
+    resultsStatus.textContent = tabs.length ? "Choose a tab to spot-check." : "Open another web page first.";
+  });
+  document.querySelector("#spot-check").onsubmit = event => {
+    event.preventDefault();
+    run(async () => {
+      const mode = event.submitter.value;
+      const name = document.querySelector("#override-name").value.trim();
+      const classification = document.querySelector("#override-type").value.trim();
+      if (Boolean(name) !== Boolean(classification)) {
+        throw new Error("Enter both a field name and a classification for the override.");
+      }
+      const rows = await request({
+        action: "inspect",
+        mode,
+        handle: target.value,
+        selector: document.querySelector("#target-selector").value,
+        overrides: name ? { [name]: classification } : {},
+      });
+      renderResults({ kind: mode, rows });
+    });
+  };
+</script>
+</html>
